@@ -33,13 +33,16 @@ class DesktopDropWeb {
   // Calling it only once silently truncates directories with >100 files.
   // See: https://wicg.github.io/entries-api/#dom-filesystemdirectoryreader-readentries
   Future<List<dynamic>> _readAllEntries(
-      web.FileSystemDirectoryReader reader) async {
+    web.FileSystemDirectoryReader reader,
+  ) async {
     final allEntries = <dynamic>[];
     while (true) {
       final completer = Completer<List<dynamic>>();
-      reader.readEntries((JSArray<web.FileSystemEntry> batch) {
-        completer.complete(batch.toDart);
-      }.toJS);
+      reader.readEntries(
+        (JSArray<web.FileSystemEntry> batch) {
+          completer.complete(batch.toDart);
+        }.toJS,
+      );
       final batch = await completer.future;
       if (batch.isEmpty) break;
       allEntries.addAll(batch);
@@ -54,11 +57,11 @@ class DesktopDropWeb {
 
       final List<dynamic> entries = await _readAllEntries(reader);
 
-      final children = await Future.wait(
-        entries.map((e) => _entryToWebDropItem(e)),
-      )
-        ..removeWhere(
-            (element) => element.name == '.DS_Store' && element.type == '');
+      final children =
+          await Future.wait(entries.map((e) => _entryToWebDropItem(e)))
+            ..removeWhere(
+              (element) => element.name == '.DS_Store' && element.type == '',
+            );
 
       return WebDropItem(
         uri: web.URL.createObjectURL(web.Blob().slice(0, 0, 'directory')),
@@ -83,35 +86,80 @@ class DesktopDropWeb {
 
     final web.File file = await fileCompleter.future;
 
+    return _fileToWebDropItem(file, relativePath: entry.fullPath);
+  }
+
+  WebDropItem _fileToWebDropItem(web.File file, {String? relativePath}) {
     return WebDropItem(
       uri: web.URL.createObjectURL(file),
       name: file.name,
       size: file.size,
       lastModified: DateTime.fromMillisecondsSinceEpoch(file.lastModified),
-      relativePath: entry.fullPath,
+      relativePath: relativePath,
       type: file.type,
       children: [],
     );
   }
 
+  Future<WebDropItem?> _dataTransferItemToWebDropItem(
+    web.DataTransferItem item,
+  ) async {
+    try {
+      final entry = item.webkitGetAsEntry();
+      if (entry != null) {
+        return await _entryToWebDropItem(entry);
+      }
+
+      final file = item.getAsFile();
+      if (file != null) {
+        return _fileToWebDropItem(file);
+      }
+    } catch (error, stackTrace) {
+      debugPrint('desktop_drop_web item: $error $stackTrace');
+    }
+    return null;
+  }
+
+  Future<void> _handleDrop(web.DragEvent event) async {
+    final transfer = event.dataTransfer;
+    if (transfer == null) {
+      await channel.invokeMethod('performOperation_web', const []);
+      return;
+    }
+
+    try {
+      final resolvedItems = await Future.wait(
+        List.generate(
+          transfer.items.length,
+          (index) => _dataTransferItemToWebDropItem(transfer.items[index]),
+        ),
+      );
+      final webItems = resolvedItems.whereType<WebDropItem>().toList();
+
+      // Some external drag sources expose files but not usable item entries.
+      if (webItems.isEmpty) {
+        for (var index = 0; index < transfer.files.length; index++) {
+          final file = transfer.files.item(index);
+          if (file != null) webItems.add(_fileToWebDropItem(file));
+        }
+      }
+
+      // Always send a terminal event, including for malformed/unreadable
+      // drops, so targets can clear drag feedback and report the failure.
+      await channel.invokeMethod(
+        'performOperation_web',
+        webItems.map((item) => item.toJson()).toList(),
+      );
+    } catch (error, stackTrace) {
+      debugPrint('desktop_drop_web: $error $stackTrace');
+      await channel.invokeMethod('performOperation_web', const []);
+    }
+  }
+
   void _registerEvents() {
     web.window.ondrop = ((web.DragEvent event) {
       event.preventDefault();
-
-      final items = event.dataTransfer!.items;
-
-      Future.wait(List.generate(items.length, (index) {
-        final item = items[index];
-        final entry = item.webkitGetAsEntry()!;
-        return _entryToWebDropItem(entry);
-      })).then((webItems) {
-        channel.invokeMethod(
-          "performOperation_web",
-          webItems.map((e) => e.toJson()).toList(),
-        );
-      }).catchError((e, s) {
-        debugPrint('desktop_drop_web: $e $s');
-      });
+      unawaited(_handleDrop(event));
     }.toJS);
 
     web.window.ondragenter = ((web.DragEvent event) {
